@@ -4,9 +4,9 @@
 #
 # - Starts cloudflared for http://localhost:8080 (the container Nginx, loopback only).
 # - Reads the generated https://<random>.trycloudflare.com hostname.
-# - Writes that exact hostname into .env (ALLOWED_HOSTS / CSRF_TRUSTED_ORIGINS),
-#   turns HTTPS_ENABLED on (secure cookies, HTTPS redirect, HSTS) and recreates
-#   only the api container. The database and evidence volumes are untouched.
+# - Adds that hostname to .env (ALLOWED_HOSTS / CSRF_TRUSTED_ORIGINS),
+#   preserves the Tailscale Funnel address and other configured hosts, and enables HTTPS.
+# - Applies the public settings to the api container.
 # The URL is temporary: it changes every time the tunnel starts and stops working
 # when this PC sleeps, shuts down or loses internet. Run .\stop-tunnel.ps1 to undo.
 param([int]$Port = 8080)
@@ -18,6 +18,7 @@ $logFile = Join-Path $stateDir "cloudflared.log"
 $pidFile = Join-Path $stateDir "cloudflared.pid"
 $urlFile = Join-Path $stateDir "url.txt"
 $envFile = Join-Path $root ".env"
+. (Join-Path $root "tunnel-settings.ps1")
 
 function Find-Cloudflared {
     $cmd = Get-Command cloudflared -ErrorAction SilentlyContinue
@@ -26,18 +27,6 @@ function Find-Cloudflared {
         if (Test-Path $p) { return $p }
     }
     throw "cloudflared.exe not found. Install it from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
-}
-
-function Set-EnvValues([hashtable]$values) {
-    if (-not (Test-Path $envFile)) { throw ".env not found. Copy .env.example to .env first." }
-    $lines = [System.Collections.Generic.List[string]]([IO.File]::ReadAllLines($envFile))
-    foreach ($key in $values.Keys) {
-        $index = -1
-        for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match "^$key=") { $index = $i; break } }
-        $line = "$key=$($values[$key])"
-        if ($index -ge 0) { $lines[$index] = $line } else { $lines.Add($line) }
-    }
-    [IO.File]::WriteAllLines($envFile, $lines, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Wait-ApiHealthy {
@@ -58,7 +47,8 @@ function Test-LocalHealth {
 }
 
 Write-Host "Checking the local stack..."
-docker compose up -d | Out-Null
+docker compose up -d --no-recreate | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Docker Compose could not start the local stack." }
 Wait-ApiHealthy
 if (-not (Test-LocalHealth)) {
     # After a WSL/Docker Desktop restart the published port can stop forwarding
@@ -71,11 +61,18 @@ if (-not (Test-LocalHealth)) {
 }
 Write-Host "Local stack OK: http://localhost:$Port/api/v1/health/"
 
-if ((Test-Path $pidFile) -and (Get-Process -Id ([int](Get-Content $pidFile)) -ErrorAction SilentlyContinue)) {
-    $existing = Get-Content $urlFile -ErrorAction SilentlyContinue
-    Write-Host "The tunnel is already running: $existing" -ForegroundColor Green
-    Write-Host "Run .\stop-tunnel.ps1 first if you want a new URL."
-    exit 0
+$previousUrl = Get-CloudflareTunnelUrl $urlFile
+if ($previousUrl -and (Test-Path $pidFile)) {
+    $existing = Get-Process -Id ([int](Get-Content $pidFile)) -ErrorAction SilentlyContinue
+    if ($existing -and $existing.ProcessName -eq "cloudflared") {
+        Set-TunnelSettings -EnvFile $envFile -Port $Port -AddUrl $previousUrl
+        docker compose up -d --no-deps api | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Docker Compose could not apply the tunnel settings." }
+        Wait-ApiHealthy
+        Write-Host "The tunnel is already running: $previousUrl" -ForegroundColor Green
+        Write-Host "Run .\stop-tunnel.ps1 first if you want a new URL."
+        exit 0
+    }
 }
 
 Write-Host "Starting Cloudflare Quick Tunnel for http://localhost:$Port ..."
@@ -84,28 +81,31 @@ $exe = Find-Cloudflared
 $process = Start-Process -FilePath $exe -ArgumentList @("tunnel", "--no-autoupdate", "--url", "http://localhost:$Port") `
     -RedirectStandardError $logFile -RedirectStandardOutput (Join-Path $stateDir "cloudflared.out") `
     -WindowStyle Hidden -PassThru
-Set-Content -Path $pidFile -Value $process.Id -Encoding ascii
 
-$hostName = $null
-for ($i = 0; $i -lt 60 -and -not $hostName; $i++) {
-    Start-Sleep -Seconds 1
-    if ($process.HasExited) { throw "cloudflared exited. See $logFile" }
-    if (Test-Path $logFile) {
-        $match = Select-String -Path $logFile -Pattern "https://([a-z0-9-]+\.trycloudflare\.com)" | Select-Object -First 1
-        if ($match) { $hostName = $match.Matches[0].Groups[1].Value }
+try {
+    $hostName = $null
+    for ($i = 0; $i -lt 60 -and -not $hostName; $i++) {
+        Start-Sleep -Seconds 1
+        if ($process.HasExited) { throw "cloudflared exited. See $logFile" }
+        if (Test-Path $logFile) {
+            $match = Select-String -Path $logFile -Pattern "https://([a-z0-9-]+\.trycloudflare\.com)" | Select-Object -First 1
+            if ($match) { $hostName = $match.Matches[0].Groups[1].Value }
+        }
     }
-}
-if (-not $hostName) { Stop-Process -Id $process.Id -Force; throw "No tunnel URL after 60 seconds. See $logFile" }
-$url = "https://$hostName"
-Set-Content -Path $urlFile -Value $url -Encoding ascii
+    if (-not $hostName) { throw "No tunnel URL after 60 seconds. See $logFile" }
+    $url = "https://$hostName"
 
-Write-Host "Configuring Django for $hostName ..."
-Set-EnvValues @{
-    "ALLOWED_HOSTS"        = "localhost,127.0.0.1,$hostName"
-    "CSRF_TRUSTED_ORIGINS" = "http://localhost:$Port,$url"
-    "HTTPS_ENABLED"        = "True"
+    Write-Host "Configuring Django for $hostName ..."
+    Set-TunnelSettings -EnvFile $envFile -Port $Port -AddUrl $url -RemoveUrl $previousUrl
+    Set-Content -Path $urlFile -Value $url -Encoding ascii
+    Set-Content -Path $pidFile -Value $process.Id -Encoding ascii
+} catch {
+    if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+    throw
 }
-docker compose up -d --force-recreate --no-deps api | Out-Null
+
+docker compose up -d --no-deps api | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Docker Compose could not apply the tunnel settings." }
 Wait-ApiHealthy
 
 Write-Host "Waiting for the public URL to respond..."
